@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>Infinite Rolling Ball on Procedural Terrain</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<style>
+			body {
+				color: #fff;
+				font-family: Monospace, sans-serif;
+				font-size: 13px;
+				text-align: center;
+				background-color: #000;
+				margin: 0px;
+				overflow: hidden;
+			}
+			#info {
+				position: absolute;
+				top: 10px;
+				width: 100%;
+				z-index: 100;
+			}
+			a { color: #08f; }
+		</style>
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "https://cdn.jsdelivr.net/npm/three@0.165.0/build/three.module.js",
+					"three/addons/": "https://cdn.jsdelivr.net/npm/three@0.165.0/examples/jsm/"
+				}
+			}
+		</script>
+	</head>
+	<body>
+		<div id="info">
+			Infinite Rolling Ball on Procedural Terrain<br/>
+			<b>W, A, S, D</b> to Roll | <b>Mouse</b> to Orbit Camera
+		</div>
+		<script type="module">
+
+		import * as THREE from 'three';
+		import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+		import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+		// --- GAME VARIABLES ---
+		let camera, scene, renderer, controls, gui, directionalLight;
+		const clock = new THREE.Clock();
+		const player = {
+			mesh: null,
+			radius: 0.5,
+			velocity: new THREE.Vector3(),
+			input: new THREE.Vector3(),
+			onGround: false,
+		};
+		const physics = {
+			gravity: 9.8,
+			playerSpeed: 25.0,
+			friction: 0.98,
+		};
+		const keysPressed = {};
+
+		// --- TERRAIN CHUNK SYSTEM ---
+		const terrainChunks = new Map();
+		let lastPlayerChunkX, lastPlayerChunkZ;
+		const chunkSettings = {
+			size: 60,       // World units for one side of a chunk
+			segments: 64,   // Number of quads on one side of a chunk
+			renderDistance: 3 // Number of chunks to render around the player (e.g., 3 -> 7x7 grid)
+		};
+		const noiseSettings = {
+			noiseIterations: 4,
+			positionFrequency: 0.05,
+			warpFrequency: 3.0,
+			warpStrength: 2.0,
+			strength: 10.0,
+		};
+
+		// --- SIMPLEX NOISE --- (Unchanged)
+		class SimplexNoise {
+			constructor(r) {
+			if (r == undefined) r = Math; this.grad3 = [[1,1,0],[-1,1,0],[1,-1,0],[-1,-1,0],[1,0,1],[-1,0,1],[1,0,-1],[-1,0,-1],[0,1,1],[0,-1,1],[0,1,-1],[-1,-1,-1]]; this.p = []; for (let i=0; i<256; i++) { this.p[i] = Math.floor(r.random()*256); } this.perm = []; for(let i=0; i<512; i++) { this.perm[i]=this.p[i & 255]; } this.F2 = 0.5*(Math.sqrt(3.0)-1.0); this.G2 = (3.0-Math.sqrt(3.0))/6.0;
+			}
+			noise(xin, yin) {
+			let n0, n1, n2; let s = (xin+yin)*this.F2; let i = Math.floor(xin+s); let j = Math.floor(yin+s); let t = (i+j)*this.G2; let X0 = i-t; let Y0 = j-t; let x0 = xin-X0; let y0 = yin-Y0; let i1, j1; if(x0>y0) {i1=1; j1=0;} else {i1=0; j1=1;} let x1 = x0 - i1 + this.G2; let y1 = y0 - j1 + this.G2; let x2 = x0 - 1.0 + 2.0 * this.G2; let y2 = y0 - 1.0 + 2.0 * this.G2; let ii = i & 255; let jj = j & 255; let gi0 = this.perm[ii+this.perm[jj]] % 12; let gi1 = this.perm[ii+i1+this.perm[jj+j1]] % 12; let gi2 = this.perm[ii+1+this.perm[jj+1]] % 12; let t0 = 0.5 - x0*x0-y0*y0; if(t0<0) n0 = 0.0; else { t0 *= t0; n0 = t0 * t0 * (this.grad3[gi0][0] * x0 + this.grad3[gi0][1] * y0); } let t1 = 0.5 - x1*x1-y1*y1; if(t1<0) n1 = 0.0; else { t1 *= t1; n1 = t1 * t1 * (this.grad3[gi1][0] * x1 + this.grad3[gi1][1] * y1); } let t2 = 0.5 - x2*x2-y2*y2; if(t2<0) n2 = 0.0; else { t2 *= t2; n2 = t2 * t2 * (this.grad3[gi2][0] * x2 + this.grad3[gi2][1] * y2); } return 70.0 * (n0 + n1 + n2);
+			}
+		}
+		const simplex = new SimplexNoise();
+
+		function getTerrainElevation(x, z) {
+			const params = noiseSettings;
+			const warpX = x + simplex.noise(x * params.positionFrequency * params.warpFrequency, z * params.positionFrequency * params.warpFrequency) * params.warpStrength;
+			const warpZ = z + simplex.noise((x + 100) * params.positionFrequency * params.warpFrequency, (z + 100) * params.positionFrequency * params.warpFrequency) * params.warpStrength;
+			let elevation = 0;
+			let amplitude = 1;
+			let frequency = params.positionFrequency;
+			for (let i = 0; i < params.noiseIterations; i++) {
+				const noise = simplex.noise(warpX * frequency, warpZ * frequency);
+				elevation += noise * amplitude;
+				amplitude *= 0.5;
+				frequency *= 2.0;
+			}
+			elevation = Math.pow(Math.abs(elevation), 1.8) * Math.sign(elevation);
+			return elevation * params.strength;
+		}
+
+		function createTerrainChunk(chunkX, chunkZ) {
+			const size = chunkSettings.size;
+			const segments = chunkSettings.segments;
+
+			const vertices = [];
+			const colors = [];
+			const indices = [];
+
+			const colorSand = new THREE.Color('#ffe894');
+			const colorGrass = new THREE.Color('#85d534');
+			const colorRock = new THREE.Color('#bfbd8d');
+			const colorSnow = new THREE.Color('#ffffff');
+
+			for (let j = 0; j <= segments; j++) {
+				for (let i = 0; i <= segments; i++) {
+					const localX = (i / segments - 0.5) * size;
+					const localZ = (j / segments - 0.5) * size;
+
+					const worldX = localX + chunkX * size;
+					const worldZ = localZ + chunkZ * size;
+
+					const y = getTerrainElevation(worldX, worldZ);
+
+					vertices.push(worldX, y, worldZ);
+
+					let color;
+					if (y < 1) { color = colorSand; }
+					else if (y < 4) { color = colorGrass; }
+					else if (y < 8) { color = colorRock; }
+					else { color = colorSnow; }
+					colors.push(color.r, color.g, color.b);
+				}
+			}
+
+			for (let j = 0; j < segments; j++) {
+				for (let i = 0; i < segments; i++) {
+					const a = i + (segments + 1) * j;
+					const b = i + (segments + 1) * (j + 1);
+					const c = (i + 1) + (segments + 1) * (j + 1);
+					const d = (i + 1) + (segments + 1) * j;
+					indices.push(a, b, d);
+					indices.push(b, c, d);
+				}
+			}
+
+			const geometry = new THREE.BufferGeometry();
+			geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+			geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+			geometry.setIndex(indices);
+			geometry.computeVertexNormals();
+
+			const material = new THREE.MeshStandardMaterial({
+				vertexColors: true,
+				roughness: 0.8,
+				metalness: 0.1,
+			});
+
+			const terrainMesh = new THREE.Mesh(geometry, material);
+			terrainMesh.receiveShadow = true;
+			terrainMesh.castShadow = true;
+			return terrainMesh;
+		}
+
+		function updateTerrainChunks() {
+			const playerChunkX = Math.round(player.mesh.position.x / chunkSettings.size);
+			const playerChunkZ = Math.round(player.mesh.position.z / chunkSettings.size);
+
+			if (playerChunkX === lastPlayerChunkX && playerChunkZ === lastPlayerChunkZ) {
+				return; // No need to update if player is in the same chunk
+			}
+
+			lastPlayerChunkX = playerChunkX;
+			lastPlayerChunkZ = playerChunkZ;
+
+			const rd = chunkSettings.renderDistance;
+			const requiredChunks = new Set();
+
+			// Determine which chunks are required
+			for (let x = playerChunkX - rd; x <= playerChunkX + rd; x++) {
+				for (let z = playerChunkZ - rd; z <= playerChunkZ + rd; z++) {
+					requiredChunks.add(`${x},${z}`);
+				}
+			}
+
+			// Add new chunks that are required but not loaded
+			for (const key of requiredChunks) {
+				if (!terrainChunks.has(key)) {
+					const [x, z] = key.split(',').map(Number);
+					const chunkMesh = createTerrainChunk(x, z);
+					scene.add(chunkMesh);
+					terrainChunks.set(key, chunkMesh);
+				}
+			}
+
+			// Remove old chunks that are no longer required
+			for (const [key, chunkMesh] of terrainChunks.entries()) {
+				if (!requiredChunks.has(key)) {
+					scene.remove(chunkMesh);
+					chunkMesh.geometry.dispose();
+					chunkMesh.material.dispose();
+					terrainChunks.delete(key);
+				}
+			}
+		}
+
+
+		function init() {
+			camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+			camera.position.set(0, 20, 20);
+			scene = new THREE.Scene();
+			scene.background = new THREE.Color(0x87CEEB);
+			scene.fog = new THREE.Fog(0x87CEEB, 100, 300);
+
+			// Lighting
+			const hemisphereLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.5);
+			hemisphereLight.position.set(0, 50, 0);
+			scene.add(hemisphereLight);
+
+			directionalLight = new THREE.DirectionalLight(0xffffff, 2);
+			directionalLight.position.set(30, 50, 30);
+			directionalLight.castShadow = true;
+			directionalLight.shadow.mapSize.width = 2048;
+			directionalLight.shadow.mapSize.height = 2048;
+			const shadowSize = chunkSettings.size;
+			directionalLight.shadow.camera.left = -shadowSize;
+			directionalLight.shadow.camera.right = shadowSize;
+			directionalLight.shadow.camera.top = shadowSize;
+			directionalLight.shadow.camera.bottom = -shadowSize;
+			directionalLight.shadow.camera.near = 0.1;
+			directionalLight.shadow.camera.far = 200;
+			scene.add(directionalLight);
+
+			// Create player ball
+			const ballGeometry = new THREE.SphereGeometry(player.radius, 32, 32);
+			const ballMaterial = new THREE.MeshStandardMaterial({
+				color: 0xff4444,
+				metalness: 0.3,
+				roughness: 0.4
+			});
+			player.mesh = new THREE.Mesh(ballGeometry, ballMaterial);
+			player.mesh.castShadow = true;
+			player.mesh.position.set(0, 25, 0); // Start higher so it falls onto terrain
+			scene.add(player.mesh);
+			directionalLight.target = player.mesh; // Make light follow the player
+
+			// Renderer
+			renderer = new THREE.WebGLRenderer({ antialias: true });
+			renderer.setPixelRatio(window.devicePixelRatio);
+			renderer.setSize(window.innerWidth, window.innerHeight);
+			renderer.shadowMap.enabled = true;
+			renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+			document.body.appendChild(renderer.domElement);
+
+			// Controls
+			controls = new OrbitControls(camera, renderer.domElement);
+			controls.maxPolarAngle = Math.PI * 0.6;
+			controls.minDistance = 3;
+			controls.maxDistance = 150;
+			controls.enableDamping = true;
+			controls.dampingFactor = 0.05;
+
+			// Event listeners
+			window.addEventListener('keydown', (e) => { keysPressed[e.code] = true; });
+			window.addEventListener('keyup', (e) => { keysPressed[e.code] = false; });
+			window.addEventListener('resize', onWindowResize);
+
+			// GUI
+			gui = new GUI();
+			gui.add(physics, 'playerSpeed', 10, 50).name('Speed');
+			gui.add(physics, 'gravity', 5, 25).name('Gravity');
+			gui.add(physics, 'friction', 0.9, 0.999).name('Friction');
+			gui.add(chunkSettings, 'renderDistance', 1, 5, 1).name('Render Distance');
+			const noiseFolder = gui.addFolder('Terrain Noise');
+			noiseFolder.add(noiseSettings, 'strength', 5, 20).name('Height');
+			noiseFolder.add(noiseSettings, 'positionFrequency', 0.01, 0.1).name('Scale');
+			noiseFolder.add(noiseSettings, 'warpStrength', 0, 5).name('Warp Strength');
+			noiseFolder.close();
+
+			// Start animation loop
+			renderer.setAnimationLoop(animate);
+			console.log("Initialization complete");
+		}
+
+		function onWindowResize() {
+			camera.aspect = window.innerWidth / window.innerHeight;
+			camera.updateProjectionMatrix();
+			renderer.setSize(window.innerWidth, window.innerHeight);
+		}
+
+		function handlePlayerInput(deltaTime) {
+			player.input.set(0, 0, 0);
+			if (keysPressed['KeyW'] || keysPressed['ArrowUp']) player.input.z = 1;
+			if (keysPressed['KeyS'] || keysPressed['ArrowDown']) player.input.z = -1;
+			if (keysPressed['KeyA'] || keysPressed['ArrowLeft']) player.input.x = 1;
+			if (keysPressed['KeyD'] || keysPressed['ArrowRight']) player.input.x = -1;
+
+			if (player.input.lengthSq() > 0) {
+				const cameraDirection = new THREE.Vector3();
+				camera.getWorldDirection(cameraDirection);
+				const forward = new THREE.Vector3(cameraDirection.x, 0, cameraDirection.z).normalize();
+				const right = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), forward).normalize();
+				const moveDirection = forward.multiplyScalar(player.input.z).add(right.multiplyScalar(player.input.x)).normalize();
+				player.velocity.x += moveDirection.x * physics.playerSpeed * deltaTime;
+				player.velocity.z += moveDirection.z * physics.playerSpeed * deltaTime;
+			}
+		}
+
+		function updatePlayer(deltaTime) {
+			handlePlayerInput(deltaTime);
+
+			// Apply gravity
+			player.velocity.y -= physics.gravity * deltaTime;
+
+			// Update position
+			player.mesh.position.add(player.velocity.clone().multiplyScalar(deltaTime));
+
+			// Apply friction
+			player.velocity.x *= physics.friction;
+			player.velocity.z *= physics.friction;
+
+			// Terrain collision
+			const terrainHeight = getTerrainElevation(player.mesh.position.x, player.mesh.position.z);
+			if (player.mesh.position.y - player.radius <= terrainHeight) {
+				player.mesh.position.y = terrainHeight + player.radius;
+
+				if (player.velocity.y < 0) {
+					player.velocity.y = -player.velocity.y * 0.3; // Bounce with damping
+				}
+				player.onGround = true;
+			} else {
+				player.onGround = false;
+			}
+
+			// Update camera target
+			controls.target.copy(player.mesh.position);
+		}
+		
+		function updateLighting() {
+			// Make the sun follow the player for consistent shadows
+			directionalLight.position.set(
+				player.mesh.position.x + 40,
+				player.mesh.position.y + 50,
+				player.mesh.position.z + 40
+			);
+			directionalLight.target.position.copy(player.mesh.position);
+			directionalLight.target.updateMatrixWorld();
+		}
+
+
+		function animate() {
+			const deltaTime = Math.min(0.05, clock.getDelta());
+
+			updatePlayer(deltaTime);
+			updateTerrainChunks(); // Check and update terrain chunks
+			updateLighting();     // Move the light with the player
+
+			controls.update();
+			renderer.render(scene, camera);
+		}
+
+		// Start everything
+		init();
+		</script>
+	</body>
+</html>
